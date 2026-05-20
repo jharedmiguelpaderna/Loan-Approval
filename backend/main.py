@@ -25,11 +25,26 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-MODEL_FILE = "svm_model.pkl"
+KNN_MODEL_FILE = "knn_model.pkl"
+SVM_MODEL_FILE = "svm_model.pkl"
+ANN_MODEL_FILE = "ann_model.pkl"
 SCALER_FILE = "scaler.pkl"
 ENCODERS_FILE = "encoders.pkl"
 FEATURE_COLUMNS_FILE = "feature_columns.pkl"
 ACTIVE_DATASET_PATH = None
+EXPECTED_FEATURE_COLUMNS = [
+    'no_of_dependents',
+    'education',
+    'self_employed',
+    'income_annum',
+    'loan_amount',
+    'loan_term',
+    'cibil_score',
+    'residential_assets_value',
+    'commercial_assets_value',
+    'luxury_assets_value',
+    'bank_asset_value',
+]
 
 
 def get_uploaded_dataset_path() -> str | None:
@@ -42,17 +57,17 @@ def create_dataset_path() -> str:
     return os.path.join(temp_dir, unique_name)
 
 class PredictionInput(BaseModel):
-    Gender: str
-    Married: str
-    Dependents: str
-    Education: str
-    Self_Employed: str
-    ApplicantIncome: float
-    CoapplicantIncome: float
-    LoanAmount: float
-    Loan_Amount_Term: float
-    Credit_History: float
-    Property_Area: str
+    no_of_dependents: float
+    education: str
+    self_employed: str
+    income_annum: float
+    loan_amount: float
+    loan_term: float
+    cibil_score: float
+    residential_assets_value: float
+    commercial_assets_value: float
+    luxury_assets_value: float
+    bank_asset_value: float
 
 @app.post("/api/upload")
 async def upload_csv(file: UploadFile = File(...)):
@@ -125,6 +140,12 @@ async def train_models():
         X = df.drop(columns=[target_col])
         feature_columns = X.columns.tolist()
 
+        # Align to the supported production feature schema when available.
+        missing_expected = [col for col in EXPECTED_FEATURE_COLUMNS if col not in feature_columns]
+        if not missing_expected:
+            feature_columns = EXPECTED_FEATURE_COLUMNS.copy()
+            X = X[feature_columns]
+
         # Safety check: ensure there are features to train on
         if X.shape[1] == 0:
             return {"error": "Dataset has 0 features! Please upload the full 'train.csv' dataset with feature columns."}
@@ -146,7 +167,7 @@ async def train_models():
                 "Algorithm": name,
                 "Accuracy": round(accuracy_score(y_test, y_pred), 4),
                 "Precision": round(precision_score(y_test, y_pred, average='weighted', zero_division=0), 4),
-                "Recall": round(recall_score(y_test, y_pred, average='weighted', zero_division=0), 4),
+                "Recall": round(recall_score(y_test, y_pred, average='macro', zero_division=0), 4),
                 "F1_Score": round(f1_score(y_test, y_pred, average='weighted', zero_division=0), 4),
                 "Matrix": cm
             }
@@ -162,9 +183,13 @@ async def train_models():
             evaluate_model(ann_model, "ANN")
         ]
 
-        # Save the best model (SVM), scaler, and encoders
-        with open(MODEL_FILE, 'wb') as f:
+        # Save all trained models, scaler, encoders, and feature schema.
+        with open(KNN_MODEL_FILE, 'wb') as f:
+            pickle.dump(knn_model, f)
+        with open(SVM_MODEL_FILE, 'wb') as f:
             pickle.dump(svm_model, f)
+        with open(ANN_MODEL_FILE, 'wb') as f:
+            pickle.dump(ann_model, f)
         with open(SCALER_FILE, 'wb') as f:
             pickle.dump(scaler, f)
         with open(ENCODERS_FILE, 'wb') as f:
@@ -181,12 +206,24 @@ async def train_models():
 async def predict_single(input_data: PredictionInput):
     try:
         # Check if model files exist
-        if not all(os.path.exists(f) for f in [MODEL_FILE, SCALER_FILE, ENCODERS_FILE, FEATURE_COLUMNS_FILE]):
+        required_files = [
+            KNN_MODEL_FILE,
+            SVM_MODEL_FILE,
+            ANN_MODEL_FILE,
+            SCALER_FILE,
+            ENCODERS_FILE,
+            FEATURE_COLUMNS_FILE,
+        ]
+        if not all(os.path.exists(f) for f in required_files):
             return {"error": "Model not trained yet. Please train the model first."}
 
-        # Load the trained model, scaler, and encoders
-        with open(MODEL_FILE, 'rb') as f:
-            model = pickle.load(f)
+        # Load trained models, scaler, and encoders
+        with open(KNN_MODEL_FILE, 'rb') as f:
+            knn_model = pickle.load(f)
+        with open(SVM_MODEL_FILE, 'rb') as f:
+            svm_model = pickle.load(f)
+        with open(ANN_MODEL_FILE, 'rb') as f:
+            ann_model = pickle.load(f)
         with open(SCALER_FILE, 'rb') as f:
             scaler = pickle.load(f)
         with open(ENCODERS_FILE, 'rb') as f:
@@ -194,11 +231,25 @@ async def predict_single(input_data: PredictionInput):
         with open(FEATURE_COLUMNS_FILE, 'rb') as f:
             feature_columns = pickle.load(f)
 
-        # Convert input to DataFrame
+        if feature_columns != EXPECTED_FEATURE_COLUMNS:
+            return {
+                "error": (
+                    "Model schema mismatch. Retrain models with the expected feature columns: "
+                    f"{EXPECTED_FEATURE_COLUMNS}"
+                )
+            }
+
+        # Convert request into a single-row DataFrame with feature keys.
         input_dict = input_data.dict()
         df = pd.DataFrame([input_dict])
 
-        # Apply the same encoding as training
+        # Enforce expected feature schema in exact order.
+        missing_columns = [col for col in EXPECTED_FEATURE_COLUMNS if col not in df.columns]
+        if missing_columns:
+            return {"error": f"Missing required input fields: {missing_columns}"}
+        df = df[EXPECTED_FEATURE_COLUMNS]
+
+        # Apply the same categorical encoders that were fitted during training.
         for col in df.columns:
             if col in encoders:
                 df[col] = encoders[col].transform(df[col].astype(str))
@@ -209,13 +260,25 @@ async def predict_single(input_data: PredictionInput):
         # Apply scaling
         df_scaled = scaler.transform(df.astype(float))
 
-        # Make prediction
-        prediction = model.predict(df_scaled)[0]
-        
-        # Convert to human-readable format
-        result = "Approved" if prediction == 1 else "Rejected"
+        # Run all models on the same normalized row.
+        knn_pred = knn_model.predict(df_scaled)[0]
+        svm_pred = svm_model.predict(df_scaled)[0]
+        ann_pred = ann_model.predict(df_scaled)[0]
 
-        return {"prediction": result, "confidence": "Based on SVM model"}
+        def to_label(value):
+            return "Approved" if int(value) == 1 else "Rejected"
+
+        # Keep top-level "prediction" for backward compatibility with frontend.
+        svm_label = to_label(svm_pred)
+        return {
+            "prediction": svm_label,
+            "model_predictions": {
+                "KNN": to_label(knn_pred),
+                "SVM": svm_label,
+                "ANN": to_label(ann_pred),
+            },
+            "confidence": "Based on SVM model",
+        }
     except Exception as e:
         print(f"PREDICTION ERROR: {str(e)}")
         return {"error": f"Prediction Error: {str(e)}"}
